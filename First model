@@ -1,0 +1,161 @@
+"""
+M10 Fuel Cell Simulator - steady-state single-cell SOFC model (first version)
+
+Cell voltage = Nernst voltage - activation - ohmic - concentration overpotentials
+
+Structure (object-oriented, as the brief requires):
+    Electrolyte  -> ohmic overpotential
+    Electrode    -> activation and concentration overpotentials
+    Cell         -> combines everything, produces polarisation + power curves
+
+Units: SI throughout (m, Pa, K, A/m^2, V). Current densities are converted to
+A/cm^2 only for plotting.
+
+IMPORTANT: parameter values below are typical literature style values used as
+placeholders. Need to replace them with values from Chan, Khor and Xia (2001) or the
+validation source (Kim et al., 1999) and record the source of each one.
+"""
+
+import numpy as np  # numerical library: arrays, exp, log, arcsinh, so one call handles a whole range of currents
+import matplotlib.pyplot as plt  # plotting library used to draw the polarisation and power curves
+
+# Physical constants
+R = 8.314       # universal gas constant, J/(mol K): links temperature to energy in the Nernst and loss equations
+F = 96485.0     # Faraday constant, C/mol: charge carried by one mole of electrons
+P_REF = 1.0e5   # reference pressure, Pa (1 bar): partial pressures are divided by this so the Nernst log is unitless
+
+
+class Electrolyte:  # the dense ceramic layer (e.g. YSZ) that carries oxide ions from cathode to anode
+    """Dense oxide-ion conductor (e.g. YSZ). Gives the ohmic overpotential."""
+
+    def __init__(self, thickness, sigma0=3.34e4, Ea_over_R=10300.0):  # runs when an Electrolyte is created; stores its properties
+        self.thickness = thickness      # m: thicker electrolyte = longer path for ions = more resistance
+        self.sigma0 = sigma0            # S/m, pre-exponential factor: the conductivity scale in the Arrhenius law
+        self.Ea_over_R = Ea_over_R      # K, activation energy / R: how strongly conductivity depends on temperature
+
+    def conductivity(self, T):  # ionic conductivity at temperature T (K)
+        """Ionic conductivity, Arrhenius dependence on temperature (S/m)."""
+        return self.sigma0 * np.exp(-self.Ea_over_R / T)  # Arrhenius: sigma = sigma0 * exp(-Ea/RT), rises steeply as T rises
+
+    def ohmic_loss(self, i, T):  # voltage lost pushing ions through the electrolyte at current density i
+        """Ohmic overpotential (V) = i * thickness / conductivity."""
+        return i * self.thickness / self.conductivity(T)  # Ohm's law per unit area: V = i * (L / sigma), linear in current
+
+
+class Electrode:  # a porous anode or cathode where the reactions happen and gases diffuse
+    """Porous electrode (anode or cathode). Gives activation and concentration losses."""
+
+    def __init__(self, name, thickness, i0, D_eff, n_electrons):  # stores the electrode's properties when it is created
+        self.name = name                # label, "anode" or "cathode"
+        self.thickness = thickness      # m: distance gas must diffuse to reach the reaction sites
+        self.i0 = i0                    # exchange current density, A/m^2: higher = faster reaction = smaller activation loss
+        self.D_eff = D_eff              # effective gas diffusivity, m^2/s: how easily gas moves through the porous structure
+        self.n = n_electrons            # electrons per reactant molecule (2 for H2, 4 for O2)
+
+    def activation_loss(self, i, T):  # voltage used up to drive the electrode reaction at current density i
+        """
+        Butler-Volmer with symmetric charge transfer (alpha = 0.5), written in its
+        inverse form: eta = (RT/F) * asinh(i / (2 i0)). Valid at low and high current,
+        unlike the Tafel equation.
+        """
+        return (R * T / F) * np.arcsinh(i / (2.0 * self.i0))  # inverse Butler-Volmer: near-linear at low i, logarithmic (Tafel-like) at high i
+
+    def concentration_loss(self, i, T, p_reactant, p_product=None):  # voltage lost because gas cannot reach the reaction sites fast enough
+        """
+        Fick diffusion of gas through the porous electrode (after Chan, Khor and Xia, 2001).
+        p_reactant, p_product in Pa. Returns np.nan past the limiting current.
+        """
+        k = (R * T / (self.n * F)) * self.thickness / self.D_eff   # Pa per (A/m^2): pressure drop across the electrode per unit current (Fick's law)
+        term = 1.0 - k * i / p_reactant  # fraction of reactant pressure left at the reaction sites; reaches 0 at the limiting current
+        loss = -(R * T / (self.n * F)) * np.log(np.where(term > 0, term, np.nan))  # Nernst-type loss from lower reactant pressure; nan past the limit to avoid log of a negative
+        if p_product is not None:   # anode: water builds up at the reaction sites
+            loss += (R * T / (self.n * F)) * np.log(1.0 + k * i / p_product)  # extra loss from the higher water pressure at the anode reaction sites
+        return loss  # total concentration overpotential for this electrode (V)
+
+
+class Cell:  # one complete cell: anode | electrolyte | cathode, plus its operating conditions
+    """Single planar SOFC: anode | electrolyte | cathode."""
+
+    def __init__(self, anode, electrolyte, cathode, T, p_H2, p_H2O, p_O2):  # builds a cell from its three layers and the gas conditions
+        self.anode, self.electrolyte, self.cathode = anode, electrolyte, cathode  # stores the three component objects
+        self.T = T                                          # K: operating temperature
+        self.p_H2, self.p_H2O, self.p_O2 = p_H2, p_H2O, p_O2  # Pa: partial pressures of hydrogen and water (anode) and oxygen (cathode)
+
+    def nernst_voltage(self):  # ideal voltage with no losses, at this temperature and gas composition
+        """Reversible voltage. E0 linear fit in T, gaseous water product."""
+        E0 = 1.253 - 2.4516e-4 * self.T  # standard potential, falls with temperature; linear fit valid at SOFC temperatures
+        ratio = (self.p_H2 / P_REF) * np.sqrt(self.p_O2 / P_REF) / (self.p_H2O / P_REF)  # p_H2 * p_O2^0.5 / p_H2O, each in bar
+        return E0 + (R * self.T / (2 * F)) * np.log(ratio)  # Nernst equation: more reactant raises the voltage, more water lowers it
+
+    def losses(self, i):  # works out every overpotential at current density i
+        """Each overpotential (V) at current density i (A/m^2)."""
+        T = self.T  # short name for the temperature
+        act = self.anode.activation_loss(i, T) + self.cathode.activation_loss(i, T)  # activation losses at both electrodes added together
+        ohm = self.electrolyte.ohmic_loss(i, T)  # ohmic loss through the electrolyte
+        conc = (self.anode.concentration_loss(i, T, self.p_H2, self.p_H2O)  # anode: hydrogen in, water out
+                + self.cathode.concentration_loss(i, T, self.p_O2))  # cathode: oxygen in, no product gas
+        return {"activation": act, "ohmic": ohm, "concentration": conc}  # dictionary so each loss can be printed or plotted on its own
+
+    def voltage(self, i):  # actual cell voltage at current density i
+        l = self.losses(i)  # get all three overpotentials
+        return self.nernst_voltage() - l["activation"] - l["ohmic"] - l["concentration"]  # V = E_Nernst - all losses
+
+    def polarisation_curve(self, i_max=4.0e4, points=400):  # voltage and power over a range of currents
+        """Returns current density (A/m^2), voltage (V), power density (W/m^2)."""
+        i = np.linspace(1.0, i_max, points)  # 400 evenly spaced current densities from ~0 to 4 A/cm^2 (4e4 A/m^2)
+        V = self.voltage(i)  # cell voltage at every one of those currents in a single call
+        keep = np.isfinite(V) & (V > 0)  # drop points past the limiting current (nan) or where voltage is negative
+        i, V = i[keep], V[keep]  # keep only the valid points
+        return i, V, i * V  # power density = current density x voltage
+
+
+def plot_cell(cell, filename="figure1_polarisation.png"):  # draws Figure 1 and saves it as an image
+    i, V, P = cell.polarisation_curve()  # get the curve data
+    i_cm2 = i / 1e4          # A/cm^2: converts from A/m^2, the unit used in SOFC papers
+    P_cm2 = P / 1e4          # W/cm^2: converts from W/m^2
+
+    fig, ax1 = plt.subplots(figsize=(7, 4.5))  # creates the figure and the left-hand (voltage) axis
+    ax1.plot(i_cm2, V, color="tab:blue", label="Cell voltage")  # voltage curve, solid blue
+    ax1.set_xlabel("Current density (A/cm$^2$)")  # x-axis label
+    ax1.set_ylabel("Cell voltage (V)", color="tab:blue")  # left y-axis label, blue to match its curve
+    ax1.set_ylim(0, 1.2)  # voltage axis from 0 to 1.2 V
+    ax1.grid(alpha=0.3)  # light grid lines
+
+    ax2 = ax1.twinx()  # second y-axis on the right, sharing the same x-axis, for power density
+    ax2.plot(i_cm2, P_cm2, color="tab:red", linestyle="--", label="Power density")  # power curve, dashed red
+    ax2.set_ylabel("Power density (W/cm$^2$)", color="tab:red")  # right y-axis label, red to match its curve
+    ax2.set_ylim(0, P_cm2.max() * 1.25)  # power axis with 25% headroom so the peak label fits
+
+    k = np.argmax(P)  # index of the maximum power point
+    ax2.plot(i_cm2[k], P_cm2[k], "o", color="tab:red")  # dot marking the peak
+    ax2.annotate(f"Peak {P_cm2[k]:.2f} W/cm$^2$ at {i_cm2[k]:.2f} A/cm$^2$",  # label text with the peak values
+                 xy=(i_cm2[k], P_cm2[k]), xytext=(0, 12), textcoords="offset points",  # placed 12 points above the peak
+                 ha="center", fontsize=9)  # centred, small font
+
+    ax1.set_title(f"SOFC polarisation curve, T = {cell.T - 273.15:.0f} °C, "  # title showing temperature in °C
+                  f"electrolyte {cell.electrolyte.thickness * 1e6:.0f} µm")  # and electrolyte thickness in micrometres
+    fig.tight_layout()  # stops labels being cut off
+    fig.savefig(filename, dpi=200)  # saves the figure as a high-resolution PNG
+    return i_cm2[k], P_cm2[k]  # returns the peak current and power so they can be printed
+
+
+if __name__ == "__main__":  # this block only runs when the file is run directly, not when imported
+    # Anode-supported cell, hydrogen with 3% water, air at the cathode.
+    # PLACEHOLDER PARAMETERS - replace with sourced values.
+    anode = Electrode("anode", thickness=500e-6, i0=5300.0, D_eff=2.0e-5, n_electrons=2)  # thick (500 µm) anode supports the cell
+    cathode = Electrode("cathode", thickness=50e-6, i0=2000.0, D_eff=5.0e-6, n_electrons=4)  # thin cathode, slower reaction (lower i0)
+    electrolyte = Electrolyte(thickness=20e-6)  # thin 20 µm electrolyte keeps ohmic loss low
+
+    cell = Cell(anode, electrolyte, cathode, T=1073.15,  # 1073.15 K = 800 °C
+                p_H2=0.97e5, p_H2O=0.03e5, p_O2=0.21e5)  # 97% H2 + 3% H2O fuel, air (21% O2), all at 1 bar total
+
+    print(f"Nernst (open-circuit) voltage: {cell.nernst_voltage():.3f} V")  # prints the ideal voltage
+    i_test = 1.0e4   # 1 A/cm^2, a standard comparison point
+    for name, value in cell.losses(i_test).items():  # loops over each loss
+        print(f"  {name:13s} loss at 1 A/cm2: {value:.3f} V")  # prints its name and size
+    print(f"Cell voltage at 1 A/cm2: {cell.voltage(i_test):.3f} V")  # prints the actual voltage at 1 A/cm^2
+
+    i_pk, p_pk = plot_cell(cell)  # draws and saves Figure 1, returns the peak power point
+    print(f"Peak power density: {p_pk:.2f} W/cm2 at {i_pk:.2f} A/cm2")  # prints the peak power
+    plt.show()  # opens the plot window    
+
